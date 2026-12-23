@@ -1,1 +1,1 @@
-{"schemaVersion":"apx-watchdog-1","status":"FAILED","checkedAt":"2026-12-22T15:56:08.627509+00:00","issues":["PRIMARY_MONITOR_DID_NOT_RUN","PRIMARY_MONITOR_UNHEALTHY"],"primaryCheckedAt":"2026-12-22T15:16:08.447251+00:00"}
+{"schemaVersion":"apx-watchdog-1","status":"FAILED","checkedAt":"2026-12-23T07:19:47.407340+00:00","issues":["PRIMARY_MONITOR_UNHEALTHY"],"primaryCheckedAt":"2026-12-23T06:28:41.797912+00:00"}
