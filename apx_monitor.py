@@ -4,33 +4,90 @@ from datetime import datetime,timedelta,time,timezone
 from zoneinfo import ZoneInfo
 import argparse,hashlib,json,os,sys
 from urllib.request import Request,urlopen
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from http.client import IncompleteRead, RemoteDisconnected
+from time import sleep
+from urllib.parse import urlsplit
 
 REPO='sn1572-poco/apx-public-json'
 API='https://api.github.com/repos/'+REPO
 RAW='https://raw.githubusercontent.com/'+REPO+'/'
 PAGES='https://sn1572-poco.github.io/apx-public-json/'
 JST=ZoneInfo('Asia/Tokyo')
+CHECK_DUE=time(9,37)
+WATCHDOG_DUE=time(10,17)
+
+def fetch_detail(url,error,attempt):
+ # Only report known sources and file types, never URLs, headers or response bodies.
+ host=urlsplit(url).hostname
+ name=urlsplit(url).path.rsplit('/',1)[-1]
+ source={'api.github.com':'github-api','raw.githubusercontent.com':'github-raw',
+         'sn1572-poco.github.io':'github-pages'}.get(host,'unknown')
+ if name not in ('calendar.json','health.json','latest.json','ranking.json',
+                 'history.json','validation.json','main'):
+  name='other'
+ if source=='github-api' and name=='other':
+  path=urlsplit(url).path
+  name='state-ref' if '/git/ref/' in path else 'state-commit' if '/git/commits/' in path else name
+ detail=dict(source=source,resource=name,attempts=attempt)
+ if isinstance(error,HTTPError):detail['httpStatus']=error.code
+ return detail
+
+def retry_delay(error,attempt):
+ if attempt>=3:return None
+ delay=(2,5)[attempt-1]
+ if isinstance(error,HTTPError):
+  if error.code not in (408,429,500,502,503,504):return None
+  retry_after=(error.headers or {}).get('Retry-After')
+  if retry_after is not None:
+   if not retry_after.isascii() or not retry_after.isdigit() or len(retry_after)>2 or int(retry_after)>15:return None
+   delay=max(delay,int(retry_after))
+ elif isinstance(error,URLError):
+  if not isinstance(error.reason,(TimeoutError,ConnectionError)):return None
+ elif not isinstance(error,(TimeoutError,ConnectionError,IncompleteRead,RemoteDisconnected)):
+  return None
+ return delay
 
 def get(url,*,auth=False):
  headers={'Accept':'application/vnd.github+json','User-Agent':'AP-X-Daily-Health','Cache-Control':'no-cache'}
  if auth and os.environ.get('GITHUB_TOKEN'):headers['Authorization']='Bearer '+os.environ['GITHUB_TOKEN']
- with urlopen(Request(url,headers=headers),timeout=25)as r:return json.load(r)
+ for attempt in range(1,4):
+  try:
+   with urlopen(Request(url,headers=headers),timeout=25)as r:return json.load(r)
+  except (URLError,TimeoutError,ConnectionError,IncompleteRead,RemoteDisconnected,ValueError) as error:
+   detail=fetch_detail(url,error,attempt)
+   delay=retry_delay(error,attempt)
+   if isinstance(error,HTTPError):error.close()
+   if delay is None:
+    error.fetch_detail=detail
+    raise
+   print(json.dumps(dict(retrying=detail,delaySeconds=delay)),file=sys.stderr)
+   sleep(delay)
+
+def failed_check(error):
+ result={'status':'FAILED','checkedAt':datetime.now(timezone.utc).isoformat(),
+         'issues':['MONITOR_FETCH_OR_SCHEMA_FAILURE'],'errorType':type(error).__name__}
+ if hasattr(error,'fetch_detail'):result['fetchDetail']=error.fetch_detail
+ return result
 
 def expected(now,calendar):
  local=now.astimezone(JST);day=local.date()-timedelta(days=1)
  if not calendar['first_date']<=local.date().isoformat()<=calendar['last_date']:raise ValueError('CALENDAR_OUT_OF_COVERAGE')
  while day.weekday()>4 or day.isoformat()in calendar['closed_dates']:day-=timedelta(days=1)
+ if day.isoformat()<calendar['first_date']:raise ValueError('CALENDAR_OUT_OF_COVERAGE')
  return day.isoformat(),(local.date()-timedelta(days=1)).isoformat()+'T23:59:59+09:00'
 
 def validate(ops,latest,ranking,history,*,now,calendar):
  errors=[];target,cutoff=expected(now,calendar)
  rid=ops.get('sourceRunId');mode=ops.get('publicationMode')
- if ops.get('evaluationDate')!=target:errors.append('DAILY_EVALUATION_STALE')
- if any(v.get('sourceRunId')!=rid for v in (latest,ranking,history)):errors.append('MIXED_RUN_IDS')
- if any(v.get('evaluationDate',v.get('asOf'))!=target for v in (latest,ranking,history)):errors.append('MIXED_EVALUATION_DATES')
- if ops.get('priceAsOf')!=target or any(v!=target for v in ops.get('dataDates',{}).values()):errors.append('INPUT_DATE_MISMATCH')
- if ops.get('disclosureCutoff')!=cutoff:errors.append('DISCLOSURE_CUTOFF_MISMATCH')
+ # The schedule determines freshness. Compare artifacts to their own run.
+ day=ops.get('evaluationDate')
+ if not day or day!=target:errors.append('DAILY_EVALUATION_STALE')
+ if not rid or any(v.get('sourceRunId')!=rid for v in (latest,ranking,history)):errors.append('MIXED_RUN_IDS')
+ if any(v.get('evaluationDate',v.get('asOf'))!=day for v in (latest,ranking,history)):errors.append('MIXED_EVALUATION_DATES')
+ dates=ops.get('dataDates') or {}
+ if ops.get('priceAsOf')!=day or dates.get('price')!=day or any(v!=day for v in dates.values()):errors.append('INPUT_DATE_MISMATCH')
+ if day==target and ops.get('disclosureCutoff')!=cutoff:errors.append('DISCLOSURE_CUTOFF_MISMATCH')
  c=ops.get('coverage',{});n=c.get('includedCount',0);h=c.get('highConfidenceCount',-1);ratio=c.get('highConfidenceRatio',-1)
  if n<=0 or not 0<=h<=n or abs(ratio-h/n)>1e-12:errors.append('CONFIDENCE_COUNT_MISMATCH')
  if c.get('unresolvedConflicts')!=0:errors.append('UNRESOLVED_CONFLICTS')
@@ -43,8 +100,11 @@ def validate(ops,latest,ranking,history,*,now,calendar):
  else:errors.append('NO_PUBLIC_DAILY_EVALUATION')
  for name in ('Aggressive','LeadingCandidate'):
   model=history.get('models',{}).get(name,{})
-  if model.get('status')!='VERIFIED' or model.get('sourceRunId')!=rid or model.get('evaluationDate')!=target or model.get('count',0)<=0:errors.append(name.upper()+'_HISTORY_NOT_SAVED')
- if ops.get('formalState',{}).get('evaluationDate')!=target and not ops.get('formalEligibility',{}).get('reasons'):errors.append('FORMAL_STALE_WITHOUT_REASON')
+  if not model or type(model.get('count')) is not int or model['count']<=0:errors.append(name.upper()+'_HISTORY_NOT_SAVED')
+  elif c.get('masterCount') is not None and model['count']!=c['masterCount']:errors.append(name.upper()+'_HISTORY_COUNT_MISMATCH')
+  elif model.get('status')!='VERIFIED':errors.append(name.upper()+'_HISTORY_UNVERIFIED')
+  elif model.get('sourceRunId')!=rid or model.get('evaluationDate')!=day:errors.append(name.upper()+'_HISTORY_RUN_MISMATCH')
+ if ops.get('formalState',{}).get('evaluationDate')!=day and (mode=='FORMAL' or not ops.get('formalEligibility',{}).get('reasons')):errors.append('FORMAL_STALE_WITHOUT_REASON')
  return sorted(set(errors))
 
 def inspect(*,now=None,fetch=get,commit=None):
@@ -53,8 +113,15 @@ def inspect(*,now=None,fetch=get,commit=None):
  result={'schemaVersion':'apx-health-2','checkedAt':now.isoformat(),'monitoredCommit':head,'issues':[],
   'runUrl':os.environ.get('APX_MONITOR_RUN_URL'),'status':'FAILED','liveOrderAuthorized':False}
  if local.weekday()>4 or local.date().isoformat()in calendar['closed_dates']:
+  if os.environ.get('APX_DEPLOY_CONCLUSION') not in (None,'','success'):
+   return {**result,'issues':['PAGES_DEPLOYMENT_FAILED']}
   return {**result,'status':'NON_TRADING_DAY','expectedEvaluationDate':expected(now,calendar)[0]}
+ target=expected(now,calendar)[0]
  ops=fetch(RAW+head+'/operations/latest.json');paths=ops['artifacts'];data={}
+ # A delayed overnight job is not evidence of a missed morning update.
+ # Still verify new deployments immediately, including pre-deadline ones.
+ waiting=(local.time()<CHECK_DUE and ops.get('evaluationDate') and ops['evaluationDate']<target)
+ if 'operations' in paths:raise ValueError('RESERVED_ARTIFACT_NAME')
  for name,path in {'operations':'operations/latest.json',**paths}.items():
   if not isinstance(path,str)or not path.startswith(('operations/','formal/','provisional/'))or '..'in path.split('/'):raise ValueError('MONITOR_PATH_NOT_ALLOWED')
   github=ops if name=='operations' else fetch(RAW+head+'/'+path)
@@ -62,34 +129,53 @@ def inspect(*,now=None,fetch=get,commit=None):
   if github!=public:result['issues'].append('PAGES_COMMIT_MISMATCH_'+name.upper())
   data[name]=github
  result['issues']+=validate(ops,data['latest'],data['ranking'],data['history'],now=now,calendar=calendar)
- result['dailyStatus']='FRESH'if ops.get('evaluationDate')==expected(now,calendar)[0]else'STALE'
- result['formalStatus']=('CURRENT'if ops.get('formalState',{}).get('evaluationDate')==expected(now,calendar)[0]else'STALE')if ops.get('publicationMode')=='FORMAL'else'WITHHELD'
+ result['dailyStatus']='FRESH'if ops.get('evaluationDate')==target else'STALE'
+ result['formalStatus']=('CURRENT'if ops.get('formalState',{}).get('evaluationDate')==target else'STALE')if ops.get('publicationMode')=='FORMAL'else'WITHHELD'
  if ops.get('publicationMode')=='PROVISIONAL':result['issues'].append('FORMAL_WITHHELD_SEE_REASONS')
  if os.environ.get('APX_DEPLOY_CONCLUSION') not in (None,'','success'):
   result['issues'].append('PAGES_DEPLOYMENT_FAILED')
  if ops['publicationMode']=='FORMAL':
   validation=data.get('validation',{})
+  if validation.get('sourceRunId')!=ops['sourceRunId'] or validation.get('evaluationDate')!=ops['evaluationDate']:
+   result['issues'].append('VALIDATION_RUN_MISMATCH')
   for name in ('Core','Aggressive','LeadingCandidate'):
    model=validation.get('models',{}).get(name,{})
    if not model.get('predictedAt') or model.get('inputSnapshotStatus','VERIFIED')!='VERIFIED':result['issues'].append('FORECAST_MODEL_NOT_VERIFIED_'+name.upper())
+ # Never mask a fetch error, corrupted history, or a failed deployment.
+ if waiting and result['issues']==['DAILY_EVALUATION_STALE']:
+  return {**result,'status':'PENDING','issues':[],'expectedEvaluationDate':target,
+          'evaluationDate':ops['evaluationDate'],'sourceRunId':ops['sourceRunId'],'dailyStatus':'PENDING'}
  result.update(status='FAILED'if result['issues']else'HEALTHY',expectedEvaluationDate=expected(now,calendar)[0],
   evaluationDate=ops['evaluationDate'],sourceRunId=ops['sourceRunId'],publicationMode=ops['publicationMode'],
   formalState=ops['formalState'],formalReasons=ops['formalEligibility']['reasons'],coverage=ops['coverage'],
   httpsObservedAt=now.isoformat(),artifactDigest=hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest())
  if not result['issues'] and ops['publicationMode']=='FORMAL':
+  # A receipt cannot predate the final successful HTTPS read.
+  observed=datetime.now(timezone.utc).isoformat() if fetch is get else now.isoformat()
+  result['httpsObservedAt']=result['checkedAt']=observed
   result['publicationReceipt']={'status':'HTTPS_VERIFIED','sourceRunId':ops['sourceRunId'],
-   'verifiedCommit':head,'publishedAt':now.isoformat(),'publicContentSha256':result['artifactDigest']}
+   'verifiedCommit':head,'publishedAt':observed,'publicContentSha256':result['artifactDigest']}
  return result
 
 def watchdog(*,now=None,fetch=get):
  now=now or datetime.now(timezone.utc);calendar=fetch(RAW+'main/operations/calendar.json');local=now.astimezone(JST)
+ target=expected(now,calendar)[0]
  if local.weekday()>4 or local.date().isoformat()in calendar['closed_dates']:return {'status':'NON_TRADING_DAY','checkedAt':now.isoformat(),'issues':[]}
+ if local.time()<WATCHDOG_DUE:return {'status':'PENDING','checkedAt':now.isoformat(),'issues':[]}
  value=fetch(RAW+'apx-monitor-state/health.json');checked=datetime.fromisoformat(value['checkedAt']).astimezone(JST)
  issues=[]
- if checked.date()!=local.date()or checked.time()<time(9,30):issues.append('PRIMARY_MONITOR_DID_NOT_RUN')
+ if checked.date()!=local.date():issues.append('PRIMARY_MONITOR_DID_NOT_RUN')
+ elif checked.time()<CHECK_DUE:issues.append('PRIMARY_MONITOR_BEFORE_DUE')
+ if checked>local:issues.append('PRIMARY_MONITOR_CLOCK_INVALID')
+ if value.get('status')=='HEALTHY' and value.get('evaluationDate')!=target:issues.append('PRIMARY_MONITOR_WRONG_DATE')
  if (now-datetime.fromisoformat(value['checkedAt'])).total_seconds()>90*60:issues.append('PRIMARY_MONITOR_HEARTBEAT_EXPIRED')
  if value.get('status')!='HEALTHY':issues.append('PRIMARY_MONITOR_UNHEALTHY')
- return {'schemaVersion':'apx-watchdog-1','status':'FAILED'if issues else'HEALTHY','checkedAt':now.isoformat(),'issues':issues,'primaryCheckedAt':value.get('checkedAt')}
+ result={'schemaVersion':'apx-watchdog-1','status':'FAILED'if issues else'HEALTHY','checkedAt':now.isoformat(),'issues':issues,'primaryCheckedAt':value.get('checkedAt')}
+ if value.get('status')=='FAILED':
+  if value.get('errorType'):result['primaryErrorType']=value['errorType']
+  result['primaryIssues']=value.get('issues',[])
+  if value.get('fetchDetail'):result['primaryFetchDetail']=value['fetchDetail']
+ return result
 
 def save_remote(value,name):
  """Separate branch. Normal descendant updates; never touches main data."""
@@ -110,10 +196,14 @@ def save_remote(value,name):
 if __name__=='__main__':
  p=argparse.ArgumentParser();p.add_argument('--watchdog',action='store_true');p.add_argument('--write-state',action='store_true');p.add_argument('--simulate-stale',action='store_true');a=p.parse_args()
  try:value=watchdog()if a.watchdog else inspect()
- except Exception as e:value={'status':'FAILED','checkedAt':datetime.now(timezone.utc).isoformat(),'issues':['MONITOR_FETCH_OR_SCHEMA_FAILURE'],'errorType':type(e).__name__}
+ except Exception as e:value=failed_check(e)
  if a.simulate_stale:value={**value,'status':'FAILED','issues':['DRILL_STALE_EVALUATION'],'drill':True}
- if a.write_state and not a.simulate_stale:
+ if a.write_state and not a.simulate_stale and value['status']!='PENDING':
   try:save_remote(value,'watchdog.json'if a.watchdog else'health.json')
-  except Exception:value={**value,'status':'FAILED','issues':value.get('issues',[])+['MONITOR_HEARTBEAT_WRITE_FAILED']}
+  except Exception as error:
+   value={**value,'status':'FAILED','issues':value.get('issues',[])+['MONITOR_HEARTBEAT_WRITE_FAILED'],
+          'writeErrorType':type(error).__name__}
+   if isinstance(error,HTTPError):value['writeHttpStatus']=error.code
+   if hasattr(error,'fetch_detail'):value['writeFetchDetail']=error.fetch_detail
  with open('apx-monitor-result.json','w',encoding='utf-8')as f:json.dump(value,f,ensure_ascii=False,indent=2)
  print(json.dumps(value,ensure_ascii=False));sys.exit(1 if value['status']=='FAILED'else 0)
