@@ -121,6 +121,14 @@ class DailyMonitor(unittest.TestCase):
         self.assertEqual(set(h['issues']),{'UNRESOLVED_CONFLICTS','FORMAL_WITHHELD_SEE_REASONS'})
         self.assertNotIn('publicationReceipt',h)
 
+        delayed=self.check('2026-12-30T00:57')
+        self.assertEqual(delayed['status'],'PENDING')
+        self.assertIn('UNRESOLVED_CONFLICTS',delayed['previousIssues'])
+        self.assertNotIn('publicationReceipt',delayed)
+        self.assertEqual(self.check('2026-12-30T09:37')['status'],'FAILED')
+        del self.models['Aggressive']
+        self.assertIn('AGGRESSIVE_HISTORY_NOT_SAVED',self.check('2026-12-30T00:57')['issues'])
+
     def test_holiday_deployment_failure(self):
         os.environ['APX_DEPLOY_CONCLUSION']='failure'
         self.assertIn('PAGES_DEPLOYMENT_FAILED',self.check('2027-01-01T09:37')['issues'])

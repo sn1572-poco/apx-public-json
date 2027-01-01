@@ -142,8 +142,17 @@ def inspect(*,now=None,fetch=get,commit=None):
    model=validation.get('models',{}).get(name,{})
    if not model.get('predictedAt') or model.get('inputSnapshotStatus','VERIFIED')!='VERIFIED':result['issues'].append('FORECAST_MODEL_NOT_VERIFIED_'+name.upper())
  # Never mask a fetch error, corrupted history, or a failed deployment.
- if waiting and result['issues']==['DAILY_EVALUATION_STALE']:
+ # An older, explicitly withheld issue is not today's deployment.
+ # Preserve its recorded reasons, but do not overwrite the last heartbeat.
+ prior={'DAILY_EVALUATION_STALE'}
+ if ops.get('publicationMode')=='PROVISIONAL' and not os.environ.get('APX_DEPLOY_CONCLUSION'):
+  prior.add('FORMAL_WITHHELD_SEE_REASONS')
+  if 'UNRESOLVED_CONFLICTS' in ops['formalEligibility']['reasons']:
+   prior.add('UNRESOLVED_CONFLICTS')
+ if waiting and set(result['issues'])<=prior:
   return {**result,'status':'PENDING','issues':[],'expectedEvaluationDate':target,
+          'previousIssues':[i for i in result['issues'] if i!='DAILY_EVALUATION_STALE'],
+          'previousFormalReasons':ops['formalEligibility']['reasons'],
           'evaluationDate':ops['evaluationDate'],'sourceRunId':ops['sourceRunId'],'dailyStatus':'PENDING'}
  result.update(status='FAILED'if result['issues']else'HEALTHY',expectedEvaluationDate=expected(now,calendar)[0],
   evaluationDate=ops['evaluationDate'],sourceRunId=ops['sourceRunId'],publicationMode=ops['publicationMode'],
